@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated data & artifacts
+data/generated/
+artifacts/
+*.log
+
+# 构建产物（deploy.sh 的 Lambda 打包目录）
+build/
+*.zip
+
+# AWS / IDE
+.aws/
+.idea/
+.vscode/
+*.iml
+.DS_Store

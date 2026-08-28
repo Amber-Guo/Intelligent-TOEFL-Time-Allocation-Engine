@@ -1,0 +1,520 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  托福备考时间策略 ML 系统基础设施：S3 数据湖/模型产物桶、DynamoDB 学生与推荐表、
+  SageMaker 训练执行角色、Lambda 推荐/训练触发函数、API Gateway REST API 与
+  EventBridge 月度重训定时规则。全部使用 AWS 原生资源类型，无第三方资源。
+
+# ---------------------------------------------------------------------------
+# 参数（Lambda 代码包由 aws/deploy/deploy.sh 先构建 zip 并上传到部署桶后传入）
+# ---------------------------------------------------------------------------
+Parameters:
+  LambdaRecommendZipBucket:
+    Type: String
+    Description: 存放 ToeflRecommend 代码包（recommend.zip）的 S3 桶名（由 deploy.sh 提供）
+  LambdaRecommendZipKey:
+    Type: String
+    Default: lambda/recommend.zip
+    Description: ToeflRecommend 代码包在 S3 中的对象键
+  LambdaTrainZipBucket:
+    Type: String
+    Description: 存放 ToeflTrainTrigger 代码包（train.zip）的 S3 桶名（由 deploy.sh 提供）
+  LambdaTrainZipKey:
+    Type: String
+    Default: lambda/train.zip
+    Description: ToeflTrainTrigger 代码包在 S3 中的对象键
+  StageName:
+    Type: String
+    Default: v1
+    Description: API Gateway 部署 stage 名称（会出现在 API URL 中）
+  ModelKey:
+    Type: String
+    Default: model/model.json
+    Description: ToeflRecommend 读取的基础模型在模型桶中的对象键
+  CohortKey:
+    Type: String
+    Default: cohort/cohort.csv
+    Description: ToeflTrainTrigger 读取的群体训练数据在数据湖桶中的对象键
+  ModelOutputKey:
+    Type: String
+    Default: model-output/
+    Description: >
+      训练输出前缀（SageMaker 会把模型打包为 model.tar.gz 上传到
+      s3://模型桶/<此前缀>/<训练任务名>/output/；训练完成后用
+      aws/scripts/publish_model.py 解包发布到 model/model.json）
+  TrainingJobNamePrefix:
+    Type: String
+    Default: toefl-train-
+    Description: SageMaker 训练任务名称前缀（train_trigger 每次创建任务时拼接时间戳）
+
+Resources:
+  # =========================================================================
+  # 1. S3 桶：数据湖 + 模型产物（版本控制开启）
+  #    桶名规则 toefl-ml-${AWS::StackName}-xxx：拼入栈名保证全局唯一且幂等，
+  #    不硬编码账号 ID、不使用随机后缀。注意：S3 桶名只允许小写，
+  #    部署时请使用小写 STACK_NAME（deploy.sh 默认值即为小写）。
+  # =========================================================================
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "toefl-ml-${AWS::StackName}-data"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ModelArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "toefl-ml-${AWS::StackName}-models"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # =========================================================================
+  # 2. DynamoDB 表（按需计费 on-demand，无需预置吞吐）
+  # =========================================================================
+  StudentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: toefl_students
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: student_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: student_id
+          KeyType: HASH
+      # 表属性（level、personal_rows 等）由 Lambda 在写入时动态添加
+
+  RecommendationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: toefl_recommendations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: student_id
+          AttributeType: S
+        - AttributeName: ts
+          AttributeType: S
+      KeySchema:
+        - AttributeName: student_id
+          KeyType: HASH
+        - AttributeName: ts
+          KeyType: RANGE
+
+  # =========================================================================
+  # 3. IAM 角色与策略
+  # =========================================================================
+  # 3.1 SageMaker 训练执行角色：训练任务运行时以该角色访问 S3/DynamoDB
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-sagemaker-execution"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # 托管策略覆盖 SageMaker 训练/推理等完整能力
+        - arn:aws:iam::aws:policy/AmazonSageMakerFullAccess
+      Policies:
+        - PolicyName: ToeflMlS3AndDynamoDB
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadWriteDataLakeBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-data"
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-data/*"
+              - Sid: ReadWriteModelArtifactsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-models"
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-models/*"
+              - Sid: ReadWriteStudentsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt StudentsTable.Arn
+              - Sid: ReadWriteRecommendationsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt RecommendationsTable.Arn
+
+  # 3.2 Lambda 执行角色：S3（仅本项目两个桶）、DynamoDB（两张表）、
+  #     sagemaker:CreateTrainingJob / DescribeTrainingJob（train_trigger 使用）
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-execution"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # 托管策略：CloudWatch Logs 写日志（Lambda 基础执行）
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ToeflMlLambdaAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadWriteDataLakeBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-data"
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-data/*"
+              - Sid: ReadWriteModelArtifactsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-models"
+                  - !Sub "arn:aws:s3:::toefl-ml-${AWS::StackName}-models/*"
+              - Sid: ReadWriteStudentsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt StudentsTable.Arn
+              - Sid: ReadWriteRecommendationsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt RecommendationsTable.Arn
+              - Sid: SageMakerTrainingJobs
+                Effect: Allow
+                Action:
+                  - sagemaker:CreateTrainingJob
+                  - sagemaker:DescribeTrainingJob
+                  - sagemaker:StopTrainingJob
+                Resource: "*"
+
+  # =========================================================================
+  # 4. Lambda 函数（Python 3.12，512MB 内存）
+  #    代码通过参数引用部署桶中的 zip；桶名以环境变量传入，避免内嵌 ARN
+  #    造成循环依赖；DependsOn 显式声明对执行角色的依赖。
+  # =========================================================================
+  ToeflRecommend:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-recommend"
+      Description: 读取基础模型与个人数据，返回听力/口语/阅读/写作最优时间分配建议
+      Runtime: python3.12
+      Handler: recommend.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 60
+      Code:
+        S3Bucket: !Ref LambdaRecommendZipBucket
+        S3Key: !Ref LambdaRecommendZipKey
+      Environment:
+        Variables:
+          MODEL_BUCKET: !Ref ModelArtifactsBucket
+          MODEL_KEY: !Ref ModelKey
+          STUDENTS_TABLE: !Ref StudentsTable
+          RECOMMENDATIONS_TABLE: !Ref RecommendationsTable
+          REGION: !Ref AWS::Region
+
+  ToeflTrainTrigger:
+    Type: AWS::Lambda::Function
+    DependsOn: LambdaExecutionRole
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-train-trigger"
+      Description: 从数据湖读取 cohort 数据，创建/查询 SageMaker 训练任务
+      Runtime: python3.12
+      Handler: train_trigger.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 30
+      Code:
+        S3Bucket: !Ref LambdaTrainZipBucket
+        S3Key: !Ref LambdaTrainZipKey
+      Environment:
+        Variables:
+          DATA_BUCKET: !Ref DataLakeBucket
+          COHORT_KEY: !Ref CohortKey
+          MODEL_BUCKET: !Ref ModelArtifactsBucket
+          MODEL_OUTPUT_KEY: !Ref ModelOutputKey
+          SAGEMAKER_ROLE_ARN: !GetAtt SageMakerExecutionRole.Arn
+          TRAINING_JOB_NAME_PREFIX: !Ref TrainingJobNamePrefix
+          REGION: !Ref AWS::Region
+
+  # =========================================================================
+  # 5. API Gateway REST API
+  #    POST /v1/recommend -> ToeflRecommend（student_id 必填，请求体透传）
+  #    POST /v1/train     -> ToeflTrainTrigger（S3 已有 cohort 数据时触发训练）
+  #    CORS：*（对两个路径各加一个 OPTIONS 预检 Mock 方法）
+  # =========================================================================
+  ApiGatewayRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      Description: 托福备考时间策略 ML 系统 REST API
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  ApiResourceV1:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !GetAtt ApiGatewayRestApi.RootResourceId
+      PathPart: v1
+
+  ApiResourceRecommend:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !Ref ApiResourceV1
+      PathPart: recommend
+
+  ApiResourceTrain:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !Ref ApiResourceV1
+      PathPart: train
+
+  # POST /v1/recommend：AWS_PROXY 透传，业务逻辑在 Lambda 中完成
+  RecommendPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ApiResourceRecommend
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ToeflRecommend.Arn}/invocations"
+
+  # POST /v1/train：S3 中已有 cohort 数据时触发训练
+  TrainPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ApiResourceTrain
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ToeflTrainTrigger.Arn}/invocations"
+
+  # CORS 预检（OPTIONS，Mock 集成返回允许跨域的响应头）
+  RecommendOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ApiResourceRecommend
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+            ResponseTemplates:
+              application/json: "{}"
+      MethodResponses:
+        - StatusCode: "200"
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Headers: true
+
+  TrainOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ApiResourceTrain
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+            ResponseTemplates:
+              application/json: "{}"
+      MethodResponses:
+        - StatusCode: "200"
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Headers: true
+
+  # 部署快照：DependsOn 所有 Method，确保快照包含最新路由定义。
+  # 注意：若日后修改 API 路由，需同步修改本资源任意属性（如 Description）触发重建，
+  # 否则 CloudFormation 不会自动重新部署 API。
+  ApiGatewayDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - RecommendPostMethod
+      - TrainPostMethod
+      - RecommendOptionsMethod
+      - TrainOptionsMethod
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      Description: !Sub "Deployment for ${AWS::StackName} API"
+
+  ApiGatewayStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      DeploymentId: !Ref ApiGatewayDeployment
+      StageName: !Ref StageName
+      Description: !Sub "${AWS::StackName} API ${StageName} stage"
+      MethodSettings:
+        - HttpMethod: "*"
+          ResourcePath: "/*"
+          MetricsEnabled: true
+          LoggingLevel: ERROR
+
+  # API Gateway -> Lambda 调用授权（使用 Fn::Sub 引用伪参数，不硬编码账号 ID）
+  ToeflRecommendApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ToeflRecommend
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGatewayRestApi}/*/POST/v1/recommend"
+
+  ToeflTrainTriggerApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ToeflTrainTrigger
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGatewayRestApi}/*/POST/v1/train"
+
+  # =========================================================================
+  # 6. EventBridge 定时规则：每月 1 日凌晨 2 点（UTC）触发周期性重训
+  # =========================================================================
+  ScheduledTrainingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-monthly-retrain"
+      Description: 每月 1 日凌晨 2 点（UTC）调用 ToeflTrainTrigger 触发周期性重训
+      ScheduleExpression: cron(0 2 1 * ? *)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ToeflTrainTrigger.Arn
+          Id: ToeflTrainTriggerMonthly
+          Input: '{"trigger":"schedule"}'
+
+  # EventBridge -> Lambda 调用授权
+  ToeflTrainTriggerSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ToeflTrainTrigger
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduledTrainingRule.Arn
+
+# ===========================================================================
+# 输出
+# ===========================================================================
+Outputs:
+  ApiUrl:
+    Description: API 完整 URL（含 stage）
+    Value: !Sub "https://${ApiGatewayRestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+  DataLakeBucketName:
+    Description: 数据湖桶名（raw cohort 数据、个人数据上传）
+    Value: !Ref DataLakeBucket
+  ModelArtifactsBucketName:
+    Description: 模型产物桶名（model.json、训练报告）
+    Value: !Ref ModelArtifactsBucket
+  StudentsTableName:
+    Description: 学生表名（student_id -> level、personal_rows）
+    Value: !Ref StudentsTable
+  RecommendationsTableName:
+    Description: 推荐结果表名（student_id + ts -> 推荐 JSON）
+    Value: !Ref RecommendationsTable
+  ToeflRecommendFunctionArn:
+    Description: ToeflRecommend Lambda 函数 ARN
+    Value: !GetAtt ToeflRecommend.Arn
+  ToeflTrainTriggerFunctionArn:
+    Description: ToeflTrainTrigger Lambda 函数 ARN
+    Value: !GetAtt ToeflTrainTrigger.Arn

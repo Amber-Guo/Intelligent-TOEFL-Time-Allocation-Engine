@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TOEFL 时间策略系统</title>
+<style>
+  :root {
+    --primary: #2563eb; --primary-dark: #1d4ed8; --bg: #f1f5f9; --card: #ffffff;
+    --text: #0f172a; --muted: #64748b; --border: #e2e8f0; --ok: #16a34a; --warn: #d97706;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.6; }
+  header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: #fff; padding: 28px 32px; }
+  header h1 { font-size: 24px; margin-bottom: 4px; }
+  header p { font-size: 14px; opacity: .9; }
+  .container { max-width: 1280px; margin: 0 auto; padding: 24px; display: grid;
+               grid-template-columns: 420px 1fr; gap: 24px; align-items: start; }
+  @media (max-width: 960px) { .container { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+          padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .card h2 { font-size: 16px; margin-bottom: 14px; color: var(--primary-dark);
+             border-left: 4px solid var(--primary); padding-left: 10px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; font-size: 14px; font-family: inherit; background: #f8fafc; }
+  input:focus, textarea:focus { outline: 2px solid var(--primary); background: #fff; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+  textarea { min-height: 160px; font-family: ui-monospace, monospace; font-size: 12px; }
+  .btn { display: inline-block; padding: 10px 18px; border: none; border-radius: 8px;
+         font-size: 14px; cursor: pointer; font-family: inherit; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover { background: var(--primary-dark); }
+  .btn-secondary { background: #e2e8f0; color: var(--text); }
+  .btn-secondary:hover { background: #cbd5e1; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .actions { display: flex; gap: 10px; margin-top: 16px; }
+  .status { margin-top: 12px; font-size: 13px; min-height: 20px; }
+  .status.error { color: #dc2626; } .status.ok { color: var(--ok); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; background: #f8fafc; }
+  .bar-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: 13px; }
+  .bar-label { width: 48px; flex-shrink: 0; }
+  .bar-track { flex: 1; background: #e2e8f0; border-radius: 6px; height: 22px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #2563eb); border-radius: 6px;
+              transition: width .5s ease; min-width: 0; }
+  .bar-val { width: 90px; text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+  .badge.ok { background: #dcfce7; color: var(--ok); }
+  .badge.warn { background: #fef3c7; color: var(--warn); }
+  .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 8px; }
+  .summary .num { font-size: 26px; font-weight: 700; color: var(--primary); }
+  .summary .cap { font-size: 12px; color: var(--muted); }
+  .hidden { display: none; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; font-size: 13px; color: var(--primary); }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎓 TOEFL 时间策略系统 <span style="font-size:13px;opacity:.8">AWS ML Infrastructure</span></h1>
+  <p>群体基础模型（学习曲线）+ 个人参数（部分池化）→ 剩余备考期各模块最优时间分配（注水优化）</p>
+</header>
+
+<div class="container">
+  <!-- ============ 左侧：输入 ============ -->
+  <div>
+    <div class="card" style="margin-bottom:20px">
+      <h2>① 基础模型训练</h2>
+      <label>训练数据来源</label>
+      <select id="dataSource">
+        <option value="prepared">预收集群体数据（数千名学生）</option>
+        <option value="csv">上传群体 CSV（cohort.csv）</option>
+      </select>
+      <div id="csvBox" class="hidden" style="margin-top:8px">
+        <label>选择群体数据 CSV 文件</label>
+        <input type="file" id="cohortFile" accept=".csv">
+        <p class="muted">与本地训练脚本相同的 schema（student_id, level, stage, stage_weeks, module, hours, score_before, score_after, improvement）</p>
+      </div>
+      <label>学生数量（预收集数据规模）</label>
+      <input type="number" id="nStudents" value="3000" min="100" max="100000">
+      <div class="actions">
+        <button class="btn btn-primary" id="btnTrain">训练基础模型</button>
+      </div>
+      <div class="status" id="trainStatus"></div>
+      <div id="trainResult" class="hidden" style="margin-top:10px">
+        <table id="trainTable"></table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>② 客户个性化与推荐</h2>
+      <div class="row">
+        <div>
+          <label>英语水平 level（1-6）</label>
+          <input type="number" id="level" value="4" min="1" max="6" step="0.5">
+        </div>
+        <div>
+          <label>随机种子（置信区间）</label>
+          <input type="number" id="seed" value="0">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>剩余备考周数</label>
+          <input type="number" id="weeks" value="6" min="0.5" max="52" step="0.5">
+        </div>
+        <div>
+          <label>每周可投入总小时数</label>
+          <input type="number" id="hoursWeek" value="20" min="1" max="84">
+        </div>
+      </div>
+      <label>各模块当前分数（0-30）</label>
+      <div class="row3">
+        <div><input type="number" id="sListening" value="27.98" min="0" max="30" step="0.01"><span class="muted">听力</span></div>
+        <div><input type="number" id="sSpeaking" value="18" min="0" max="30" step="0.01"><span class="muted">口语</span></div>
+        <div><input type="number" id="sReading" value="29.97" min="0" max="30" step="0.01"><span class="muted">阅读</span></div>
+        <div><input type="number" id="sWriting" value="20.33" min="0" max="30" step="0.01"><span class="muted">写作</span></div>
+      </div>
+      <label>客户个人备考记录（JSON 数组，可为空）</label>
+      <textarea id="personalRows" spellcheck="false"></textarea>
+      <div class="actions">
+        <button class="btn btn-secondary" id="btnDemoData">填入示例数据</button>
+        <button class="btn btn-primary" id="btnRecommend">获取最优分配</button>
+      </div>
+      <div class="status" id="recStatus"></div>
+    </div>
+  </div>
+
+  <!-- ============ 右侧：结果 ============ -->
+  <div>
+    <div class="card" style="margin-bottom:20px">
+      <h2>③ 最优时间分配（剩余备考期总量）</h2>
+      <div id="allocBars"><p class="muted">训练并推荐后将在此展示各模块时间分配。</p></div>
+      <div class="summary hidden" id="summaryBox">
+        <div><div class="num" id="sumTotalGain">–</div><div class="cap">预测总分提升 (分)</div></div>
+        <div><div class="num" id="sumBudget">–</div><div class="cap">总投入小时</div></div>
+        <div><div class="num" id="sumVsBase">–</div><div class="cap">相对均分优化收益 (分)</div></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px">
+      <h2>④ 周计划与置信区间</h2>
+      <table id="scheduleTable" class="hidden">
+        <thead><tr><th>模块</th><th>每周小时</th><th>预测提升 p50</th><th>90% 区间</th><th>边际收益(分/时)</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="personalBox" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+        <h2 style="border:none;padding:0;margin:0 0 6px;color:var(--muted);font-size:13px">客户个人参数（部分池化）</h2>
+        <table id="personalTable"></table>
+      </div>
+      <div id="warningsBox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const MODULES = ["listening", "speaking", "reading", "writing"];
+const ZH = { listening: "听力", speaking: "口语", reading: "阅读", writing: "写作" };
+const COLORS = { listening: "#3b82f6", speaking: "#f59e0b", reading: "#10b981", writing: "#8b5cf6" };
+
+const demoRows = [
+  {"module":"reading","stage":1,"stage_weeks":2,"hours":14.34,"score_before":19.0,"score_after":25.66},
+  {"module":"listening","stage":1,"stage_weeks":2,"hours":16.49,"score_before":18.36,"score_after":25.45},
+  {"module":"writing","stage":1,"stage_weeks":2,"hours":9.38,"score_before":16.67,"score_after":20.33},
+  {"module":"reading","stage":2,"stage_weeks":2,"hours":23.0,"score_before":25.66,"score_after":29.19},
+  {"module":"listening","stage":2,"stage_weeks":2,"hours":16.87,"score_before":25.45,"score_after":27.98},
+  {"module":"reading","stage":3,"stage_weeks":3,"hours":26.61,"score_before":29.19,"score_after":29.97}
+];
+
+const $ = id => document.getElementById(id);
+
+function setStatus(el, msg, ok) {
+  el.textContent = msg;
+  el.className = "status " + (ok ? "ok" : "error");
+}
+
+function currentScores() {
+  return {
+    listening: parseFloat($("sListening").value),
+    speaking: parseFloat($("sSpeaking").value),
+    reading: parseFloat($("sReading").value),
+    writing: parseFloat($("sWriting").value)
+  };
+}
+
+function parsePersonalRows() {
+  const t = $("personalRows").value.trim();
+  if (!t) return [];
+  try {
+    const arr = JSON.parse(t);
+    if (!Array.isArray(arr)) throw new Error("必须是数组");
+    return arr;
+  } catch (e) {
+    throw new Error("个人数据 JSON 解析失败: " + e.message);
+  }
+}
+
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.detail || data.error || JSON.stringify(data));
+  return data;
+}
+
+async function readCohortCSV() {
+  const file = $("cohortFile").files[0];
+  if (!file) throw new Error("请选择 cohort.csv 文件");
+  const text = await file.text();
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) throw new Error("CSV 内容为空");
+  return lines;
+}
+
+// ---------- 训练 ----------
+$("dataSource").addEventListener("change", () => {
+  $("csvBox").classList.toggle("hidden", $("dataSource").value !== "csv");
+});
+
+$("btnTrain").addEventListener("click", async () => {
+  const btn = $("btnTrain");
+  btn.disabled = true;
+  setStatus($("trainStatus"), "训练中（数千名学生 × 多阶段，请稍候）…", true);
+  try {
+    let body;
+    if ($("dataSource").value === "csv") {
+      const lines = await readCohortCSV();
+      // 前端把 CSV 行转成后端可接收的对象数组
+      const header = lines[0].split(",").map(h => h.trim());
+      const rows = lines.slice(1).map(l => {
+        const v = l.split(",").map(x => x.trim());
+        const o = {}; header.forEach((h, i) => { o[h] = isNaN(v[i]) ? v[i] : parseFloat(v[i]); });
+        return o;
+      });
+      body = { use_prepared_data: false, seed: 42, rows };
+    } else {
+      body = { use_prepared_data: true, n_students: parseInt($("nStudents").value), seed: 42 };
+    }
+    const res = await api("/v1/train", body);
+    renderTrain(res);
+    setStatus($("trainStatus"), "✔ 基础模型训练完成", true);
+  } catch (e) {
+    setStatus($("trainStatus"), "✘ " + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------- 推荐 ----------
+$("btnDemoData").addEventListener("click", () => {
+  $("personalRows").value = JSON.stringify(demoRows, null, 1);
+  $("level").value = 4;
+});
+
+$("btnRecommend").addEventListener("click", async () => {
+  const btn = $("btnRecommend");
+  btn.disabled = true;
+  setStatus($("recStatus"), "计算中…", true);
+  try {
+    const body = {
+      level: parseFloat($("level").value),
+      remaining_weeks: parseFloat($("weeks").value),
+      hours_per_week: parseFloat($("hoursWeek").value),
+      max_hours_per_week: 40,
+      current_scores: currentScores(),
+      personal_rows: parsePersonalRows(),
+      seed: parseInt($("seed").value) || 0
+    };
+    const res = await api("/v1/recommend", body);
+    renderResults(res);
+    setStatus($("recStatus"), "✔ 推荐完成", true);
+  } catch (e) {
+    setStatus($("recStatus"), "✘ " + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------- 渲染 ----------
+function renderTrain(res) {
+  const rows = MODULES.map(m => {
+    const p = res.modules[m];
+    return `<tr><td>${ZH[m]}</td><td>${p.A.toFixed(3)}</td><td>${p.B.toFixed(3)}</td><td>${p.gamma >= 0 ? "+" : ""}${p.gamma.toFixed(4)}</td></tr>`;
+  }).join("");
+  $("trainResult").classList.remove("hidden");
+  $("trainTable").innerHTML =
+    `<thead><tr><th>模块</th><th>A 渐近上限</th><th>B 半饱和小时</th><th>γ 水平敏感度</th></tr></thead>
+     <tbody>${rows}</tbody>
+     <tfoot><tr><td colspan="4" class="muted">学生数 ${res.n_students} · R²=${(res.r2 ?? 0).toFixed(4)} · RMSE=${(res.rmse ?? 0).toFixed(4)} · 模型 ${res.model_fingerprint}</td></tr></tfoot>`;
+}
+
+function renderResults(res) {
+  // 分配柱状图
+  const hours = res.allocation.hours;
+  const gains = res.allocation.gains;
+  const maxH = Math.max(...Object.values(hours), 1);
+  const maxG = Math.max(...Object.values(gains), 1);
+  $("allocBars").innerHTML = MODULES.map(m => {
+    const w = (hours[m] / maxH) * 100;
+    const gw = (gains[m] / maxG) * 100;
+    return `
+      <div class="bar-row">
+        <span class="bar-label">${ZH[m]}</span>
+        <span class="bar-track" style="width:38%"><span class="bar-fill" style="width:${w}%;background:${COLORS[m]}" title="时间 ${hours[m]}h"></span></span>
+        <span class="bar-val"><b>${hours[m].toFixed(1)}h</b> · +${gains[m].toFixed(1)}分</span>
+      </div>`;
+  }).join("");
+
+  $("summaryBox").classList.remove("hidden");
+  $("sumTotalGain").textContent = "+" + res.allocation.total_gain.toFixed(1);
+  $("sumBudget").textContent = res.budget_hours.toFixed(0) + "h";
+  $("sumVsBase").textContent = "+" + res.allocation.improvement_vs_baseline.toFixed(1);
+
+  // 周计划表
+  $("scheduleTable").classList.remove("hidden");
+  const tbody = $("scheduleTable").querySelector("tbody");
+  tbody.innerHTML = MODULES.map(m => {
+    const ci = res.confidence.per_module[m];
+    const sch = res.schedule_per_week[m];
+    const marg = res.allocation.marginals[m];
+    return `<tr>
+      <td>${ZH[m]}</td>
+      <td>${sch.toFixed(1)} 小时/周</td>
+      <td>+${ci.p50.toFixed(1)}</td>
+      <td>[${ci.p5.toFixed(1)}, ${ci.p95.toFixed(1)}]</td>
+      <td>${marg.toFixed(3)}</td>
+    </tr>`;
+  }).join("");
+  const tot = res.confidence.total_gain;
+  tbody.insertAdjacentHTML("beforeend",
+    `<tr style="font-weight:700;border-top:2px solid var(--primary)">
+       <td>总分</td><td>${res.schedule_total_per_week.toFixed(1)} 小时/周</td>
+       <td>+${tot.p50.toFixed(1)}</td><td>[${tot.p5.toFixed(1)}, ${tot.p95.toFixed(1)}]</td><td>—</td>
+     </tr>`);
+
+  // 个人参数
+  const pp = res.personal_params;
+  $("personalBox").classList.remove("hidden");
+  $("personalTable").innerHTML =
+    `<tbody>
+       <tr><td>学习效率 r̂</td><td>${pp.r_hat >= 0 ? "+" : ""}${pp.r_hat.toFixed(3)}（群体均值 0）</td></tr>
+       <tr><td>后验标准差 σ_post</td><td>${pp.sigma_r_post.toFixed(4)}</td></tr>
+       <tr><td>收缩系数 shrinkage</td><td>${(pp.shrinkage * 100).toFixed(1)}%（1=完全拉向群体均值）</td></tr>
+       <tr><td>个人观测数</td><td>${pp.n_obs} 行</td></tr>
+     </tbody>`;
+
+  // 警告
+  const warns = res.warnings || [];
+  $("warningsBox").innerHTML = warns.map(w =>
+    `<div style="margin-top:8px;font-size:13px;color:var(--warn)">⚠ ${w}</div>`).join("");
+}
+</script>
+</body>
+</html>
